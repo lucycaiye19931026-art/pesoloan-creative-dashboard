@@ -65,15 +65,18 @@ def fb_rows(side,acts,start,end):
    for i in range(0,len(adids),50):
     q=requests.get(FB_BASE,timeout=45,params={'access_token':token,'ids':','.join(adids[i:i+50]),'fields':'name,created_time,creative{id,name,thumbnail_url,image_url,object_type,video_id,object_story_spec,asset_feed_spec}'})
     if q.status_code==200: meta.update(q.json())
-   video_meta={}; video_ids=list({str(c.get('video_id')) for c in [((v or {}).get('creative') or {}) for v in meta.values()] if c.get('video_id')})
-   # 使用Graph多ID批量读取视频，避免逐视频请求导致全月采集耗时数分钟。
-   for i in range(0,len(video_ids) if os.getenv('CREATIVE_EAGER_VIDEO','0')=='1' else 0,50):
-    vr=requests.get(FB_BASE,timeout=45,params={'access_token':token,'ids':','.join(video_ids[i:i+50]),'fields':'source,picture,permalink_url'})
-    if vr.status_code==200: video_meta.update(vr.json())
+   video_meta={}; video_ids=sorted({str(vid) for v in meta.values() for vid in extract_video_ids((v or {}).get('creative') or {})})
+   for i in range(0,len(video_ids),50):
+    try:
+     vr=requests.get(FB_BASE,timeout=12,params={'access_token':token,'ids':','.join(video_ids[i:i+50]),'fields':'picture,thumbnails.limit(12){uri,width,height,is_preferred}'})
+     if vr.status_code==200: video_meta.update(vr.json())
+    except (requests.RequestException,ValueError): pass
    for x in rows:
     adid=str(x.get('ad_id','')); m=meta.get(adid,{}) or {}; c=m.get('creative') or {}; cid=str(c.get('id') or adid); vid=str(c.get('video_id') or next(iter(extract_video_ids(c)),'')); vm=video_meta.get(vid,{})
     z=base_row(side,'facebook',aid,cid,c.get('name') or x.get('ad_name'),x.get('date_start')); typ=str(c.get('object_type','')).upper(); is_video=bool(vid or 'VIDEO' in typ)
-    z.update(spend=round(num(x.get('spend')),2),impressions=int(num(x.get('impressions'))),clicks=int(num(x.get('clicks'))),format='video' if is_video else 'image',preview_url=c.get('thumbnail_url') or vm.get('picture') or c.get('image_url'),media_url=vm.get('source') if is_video else c.get('image_url'),player_type='video' if is_video else 'image',download_url=vm.get('source') if is_video else c.get('image_url'),created_time=m.get('created_time'),ad_id=adid,video_id=vid,video_ids=extract_video_ids(c)); out.append(z)
+    thumbs=[t for t in (vm.get('thumbnails') or {}).get('data',[]) if t.get('uri')]; thumb=max(thumbs,key=lambda t:(bool(t.get('is_preferred')),num(t.get('width'))*num(t.get('height'))),default={})
+    cover=secure_url((thumb.get('uri') or vm.get('picture') or c.get('thumbnail_url')) if is_video else (c.get('thumbnail_url') or c.get('image_url')))
+    z.update(spend=round(num(x.get('spend')),2),impressions=int(num(x.get('impressions'))),clicks=int(num(x.get('clicks'))),format='video' if is_video else 'image',preview_url=cover,thumbnail_width=thumb.get('width'),thumbnail_height=thumb.get('height'),created_time=m.get('created_time'),ad_id=adid,video_id=vid,video_ids=extract_video_ids(c)); out.append(z)
   except Exception as e: out.append({'side':side,'channel':'facebook','account_id':aid,'source_status':'error','source_error':str(e)[:120]})
  return out
 
@@ -106,14 +109,24 @@ def tt_rows(side,adv,start,end):
     for a in (q.json().get('data') or {}).get('list',[]): meta[str(a.get('ad_id'))]=a
   video_ids=list({str(a.get('video_id')) for a in meta.values() if a.get('video_id')}); video_meta={}
   # TikTok官方限制：/file/video/ad/info 每次最多60个video_ids。
-  for i in range(0,len(video_ids) if os.getenv('CREATIVE_EAGER_VIDEO','0')=='1' else 0,60):
-   vq=requests.get(f'{TT_BASE}/file/video/ad/info/',headers=headers,timeout=45,params={'advertiser_id':adv,'video_ids':json.dumps(video_ids[i:i+60])}); vd=vq.json()
-   if vd.get('code')==0:
-    for v in (vd.get('data') or {}).get('list',[]): video_meta[str(v.get('video_id'))]=v
+  for i in range(0,len(video_ids),60):
+   try:
+    vq=requests.get(f'{TT_BASE}/file/video/ad/info/',headers=headers,timeout=12,params={'advertiser_id':adv,'video_ids':json.dumps(video_ids[i:i+60])}); vd=vq.json()
+    if vd.get('code')==0:
+     for v in (vd.get('data') or {}).get('list',[]): video_meta[str(v.get('video_id'))]=v
+   except (requests.RequestException,ValueError): pass
+  image_ids=sorted({str(i) for a in meta.values() if not a.get('video_id') for i in (a.get('image_ids') or []) if i}); image_meta={}
+  for i in range(0,len(image_ids),50):
+   try:
+    iq=requests.get(f'{TT_BASE}/file/image/ad/info/',headers=headers,timeout=12,params={'advertiser_id':adv,'image_ids':json.dumps(image_ids[i:i+50])}); jd=iq.json()
+    if jd.get('code')==0:
+     for v in (jd.get('data') or {}).get('list',[]): image_meta[str(v.get('image_id'))]=v
+   except (requests.RequestException,ValueError): pass
   for x in rows:
    dim=x.get('dimensions') or {}; m=x.get('metrics') or {}; cid=str(dim.get('ad_id','')); a=meta.get(cid,{}); vid=str(a.get('video_id') or ''); vm=video_meta.get(vid,{}); images=a.get('image_ids') or []; is_video=bool(vid)
-   cover=secure_url(vm.get('video_cover_url') or vm.get('cover_url') or vm.get('poster_url') or a.get('video_cover_url') or a.get('image_url')); media=secure_url(vm.get('preview_url') or vm.get('play_url') or vm.get('video_url'))
-   z=base_row(side,'tiktok',adv,cid,a.get('ad_name') or m.get('ad_name'),str(dim.get('stat_time_day',''))[:10]); z.update(spend=round(num(m.get('spend')),2),impressions=int(num(m.get('impressions'))),clicks=int(num(m.get('clicks'))),format='video' if is_video else 'image',preview_url=cover,media_url=media,player_type='video' if is_video else 'image',download_url=media,created_time=a.get('create_time'),image_ids=images,video_id=vid); out.append(z)
+   asset=vm if is_video else (image_meta.get(str(images[0]),{}) if images else {});
+   cover=secure_url((asset.get('video_cover_url') or asset.get('cover_url') or asset.get('poster_url') or a.get('video_cover_url')) if is_video else (asset.get('image_url') or asset.get('preview_url') or a.get('image_url')))
+   z=base_row(side,'tiktok',adv,cid,a.get('ad_name') or m.get('ad_name'),str(dim.get('stat_time_day',''))[:10]); z.update(spend=round(num(m.get('spend')),2),impressions=int(num(m.get('impressions'))),clicks=int(num(m.get('clicks'))),format='video' if is_video else 'image',preview_url=cover,thumbnail_width=asset.get('width') or asset.get('video_width'),thumbnail_height=asset.get('height') or asset.get('video_height'),created_time=a.get('create_time'),image_ids=images,video_id=vid); out.append(z)
  except Exception as e: out.append({'side':side,'channel':'tiktok','account_id':adv,'source_status':'error','source_error':str(e)[:120]})
  return out
 
@@ -136,7 +149,7 @@ def gg_rows(customers,start,end,side='android'):
      # ad_group_ad_asset_view也会返回标题、描述等文字Asset；素材看板只允许真实图片/视频。
      if not image and not video: continue
      preview=image or f'https://i.ytimg.com/vi/{video}/hqdefault.jpg'; fmt='video' if video else 'image'
-     z=base_row(side,'google',cid,cid2,asset.get('name') or cid2,seg.get('date')); z.update(spend=round(num(met.get('costMicros'))/1e6,2),impressions=int(num(met.get('impressions'))),clicks=int(num(met.get('clicks'))),format=fmt,preview_url=preview,media_url=f'https://www.youtube.com/embed/{video}?autoplay=1&rel=0' if video else image,player_type='youtube' if video else 'image',download_url=image,ad_id=aid); out.append(z)
+     z=base_row(side,'google',cid,cid2,asset.get('name') or cid2,seg.get('date')); z.update(spend=round(num(met.get('costMicros'))/1e6,2),impressions=int(num(met.get('impressions'))),clicks=int(num(met.get('clicks'))),format=fmt,preview_url=preview,ad_id=aid,video_id=video,thumbnail_size_note='YouTube供图比例，视频原始尺寸未核验' if video else None); out.append(z)
   except Exception as e: out.append({'side':side,'channel':'google','account_id':cid,'source_status':'error','source_error':str(e)[:120]})
  return out
 
@@ -169,7 +182,7 @@ def merge_adjust(rows,adj):
 def aggregate(rows,month):
  good=[x for x in rows if x.get('source_status')=='ok']; errors=[x for x in rows if x.get('source_status')!='ok']; groups={}
  for x in good:
-  k=(x['side'],x['channel'],x['account_id'],x['creative_id']); g=groups.setdefault(k,{z:x.get(z) for z in ['side','channel','account_id','creative_id','creative_name','format','preview_url','media_url','player_type','download_url','created_time','attribution_status','video_id','video_ids','ad_id']}); g.setdefault('daily',{}); d=g['daily'].setdefault(x['day'],{'spend':0,'impressions':0,'clicks':0,'loans':0,'attribution_clicks':0});
+  k=(x['side'],x['channel'],x['account_id'],x['creative_id']); g=groups.setdefault(k,{z:x.get(z) for z in ['side','channel','account_id','creative_id','creative_name','format','preview_url','media_url','player_type','download_url','created_time','attribution_status','video_id','video_ids','ad_id','thumbnail_width','thumbnail_height','thumbnail_size_note']}); g.setdefault('daily',{}); d=g['daily'].setdefault(x['day'],{'spend':0,'impressions':0,'clicks':0,'loans':0,'attribution_clicks':0});
   for f in d:d[f]+=num(x.get(f))
  out=[]
  for g in groups.values():

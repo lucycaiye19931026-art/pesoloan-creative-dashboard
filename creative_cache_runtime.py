@@ -9,7 +9,7 @@ from datetime import datetime, timezone
 ROOT = Path(os.getenv('CREATIVE_CACHE_DIR', '/tmp/pesoloan-creative-cache'))
 LOCK = threading.Lock()
 TASKS = {}
-VERSION = 'month-v2'
+VERSION = 'month-thumbnails-v1'
 
 def stamp(): return datetime.now(timezone.utc).isoformat()
 def path(key):
@@ -32,7 +32,8 @@ def save(key, value):
   if os.path.exists(tmp): os.unlink(tmp)
 def checkpoint(month, label, fn, args):
  # 不保存函数参数或认证信息，只保存媒体业务结果。
- key='source:'+month+':'+label+':'+hashlib.sha256(repr(args).encode()).hexdigest()
+ source_revision = ':fb-parser-v3' if getattr(fn, '__name__', '') == 'fb_rows' else ''
+ key='source:'+month+':'+label+source_revision+':'+hashlib.sha256(repr(args).encode()).hexdigest()
  hit=read(key)
  if hit is not None: return hit
  value=fn(*args)
@@ -45,7 +46,7 @@ def status(month):
   s=dict(TASKS.get(month) or read('status:'+month,7*86400) or {'status':'not_started'})
   alive=bool(TASKS.get(month,{}).get('_alive'))
  s.pop('_alive',None)
- cached=read('result:'+month)
+ cached=read('result:fb-parser-v3:'+month)
  if cached:
   s['status']='partial' if cached.get('errors') else 'completed'
  elif s.get('status')=='collecting' and not alive:
@@ -57,7 +58,7 @@ def status(month):
 def _work(month, fn):
  try:
   result=fn(month)
-  save('result:'+month,result)
+  save('result:fb-parser-v3:'+month,result)
   s={'status':'partial' if result.get('errors') else 'completed','finished_at':stamp(),'error':None,'source_errors':len(result.get('errors',[]))}
  except Exception as e:
   # 不输出媒体响应/请求URL，避免认证信息进入状态。
